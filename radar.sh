@@ -3,6 +3,7 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+declare -a ACCESS_LOGS=() SERVICE_UNITS=()
 
 # shellcheck source=./config.env.example
 [[ -f "$SCRIPT_DIR/config.env.example" ]] && source "$SCRIPT_DIR/config.env.example"
@@ -20,6 +21,12 @@ source "$SCRIPT_DIR/parsers/status.sh"
 source "$SCRIPT_DIR/parsers/fail2ban.sh"
 # shellcheck source=./parsers/errorlog.sh
 source "$SCRIPT_DIR/parsers/errorlog.sh"
+# shellcheck source=./parsers/services.sh
+source "$SCRIPT_DIR/parsers/services.sh"
+
+if (( ${#ACCESS_LOGS[@]} == 0 )) && [[ -n "${LOG:-}" ]]; then
+    ACCESS_LOGS=("$LOG")
+fi
 
 declare -A ip_counts=()
 declare -A network_counts=()
@@ -41,6 +48,8 @@ declare -A live_connection_state_counts=()
 declare -A live_connection_flow_counts=()
 declare -A error_signal_counts=()
 declare -A fail2ban_current_bans_by_jail=()
+declare -A service_states=()
+declare -A database_metrics=()
 declare -a scanner_events=()
 declare -a fail2ban_events=()
 declare -a error_events=()
@@ -68,6 +77,8 @@ ENABLE_UFW="${ENABLE_UFW:-1}"
 ENABLE_SS="${ENABLE_SS:-1}"
 ENABLE_SYSTEM_METRICS="${ENABLE_SYSTEM_METRICS:-1}"
 ENABLE_FAIL2BAN_STATUS="${ENABLE_FAIL2BAN_STATUS:-1}"
+ENABLE_DB_METRICS="${ENABLE_DB_METRICS:-0}"
+DB_DEFAULTS_FILE="${DB_DEFAULTS_FILE:-}"
 FAIL2BAN_CLIENT_PREFIX="${FAIL2BAN_CLIENT_PREFIX:-}"
 NGINX_FD_PREFIX="${NGINX_FD_PREFIX:-}"
 UFW_PREFIX="${UFW_PREFIX:-}"
@@ -94,6 +105,10 @@ expand_path() {
     printf '%s\n' "${value/#\~/$HOME}"
 }
 
+quote_remote_arg() {
+    printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
 configure_ssh_args() {
     SSH_ARGS=()
     SSH_KEY_PATH=""
@@ -116,10 +131,6 @@ validate_runtime_config() {
         missing+=("SERVER")
     fi
 
-    if [[ -z "${LOG:-}" ]]; then
-        missing+=("LOG")
-    fi
-
     if (( ENABLE_ERROR_LOG == 1 )) && [[ -z "${ERROR_LOG:-}" ]]; then
         missing+=("ERROR_LOG")
     fi
@@ -131,6 +142,11 @@ validate_runtime_config() {
     if (( ${#missing[@]} > 0 )); then
         printf 'Missing config values: %s\n' "${missing[*]}" >&2
         show_config_help
+        exit 1
+    fi
+
+    if (( ${#ACCESS_LOGS[@]} == 0 && ENABLE_ERROR_LOG != 1 && ENABLE_FAIL2BAN != 1 )) && ! snapshots_enabled; then
+        printf 'Configure at least one log or snapshot collector.\n' >&2
         exit 1
     fi
 }
@@ -261,14 +277,23 @@ build_overview_section() {
     local new_ips="$3"
     local avg_size="$4"
     declare -n out="$out_name"
+    local access_label="${ACCESS_LOGS[0]:-off}"
+    local ufw_count="off"
+
+    if (( ${#ACCESS_LOGS[@]} > 1 )); then
+        access_label="${#ACCESS_LOGS[@]} logs"
+    fi
+    if (( ENABLE_UFW == 1 )); then
+        ufw_count="${#ufw_rules[@]}"
+    fi
 
     out=(
         "Overview"
         "Server: $SERVER"
         "Rate: $rpm req/min | New IPs/m: $new_ips | Avg bytes: $avg_size | TLS errs: $tls_handshake_error_count"
-        "Load: $SYSTEM_LOAD_AVG | Mem: $SYSTEM_MEMORY_USAGE | nginx fd: $NGINX_OPEN_FDS | UFW deny: ${#ufw_rules[@]} | F2B current: $FAIL2BAN_CURRENT_BANS"
+        "Load: $SYSTEM_LOAD_AVG | Mem: $SYSTEM_MEMORY_USAGE | nginx fd: $NGINX_OPEN_FDS | UFW deny: $ufw_count | F2B current: $FAIL2BAN_CURRENT_BANS"
         "Snapshot: $SNAPSHOT_LAST_APPLIED | Updated: $(date '+%Y-%m-%d %H:%M:%S')"
-        "Access: $LOG ($NGINX_LINES_PROCESSED) | Error: $ERROR_LOG ($ERROR_LINES_PROCESSED) | Fail2Ban: $FAIL2BAN_LOG ($FAIL2BAN_LINES_PROCESSED)"
+        "Access: $access_label ($NGINX_LINES_PROCESSED) | Error: ${ERROR_LOG:-off} ($ERROR_LINES_PROCESSED) | Fail2Ban: ${FAIL2BAN_LOG:-off} ($FAIL2BAN_LINES_PROCESSED)"
     )
 }
 
@@ -456,11 +481,16 @@ build_protection_section() {
     local rows
     local jail count
     local displayed=0
+    local ufw_count="off"
+
+    if (( ENABLE_UFW == 1 )); then
+        ufw_count="${#ufw_rules[@]}"
+    fi
 
     out=(
         "Protection + F2B"
         "$(printf '%-16s %5s' "Signal" "Value")"
-        "$(printf '%-16s %5s' "UFW deny" "${#ufw_rules[@]}")"
+        "$(printf '%-16s %5s' "UFW deny" "$ufw_count")"
         "$(printf '%-16s %5s' "F2B jails" "$FAIL2BAN_ACTIVE_JAILS")"
         "$(printf '%-16s %5s' "F2B current" "$FAIL2BAN_CURRENT_BANS")"
         "$(printf '%-16s %5s' "F2B total" "$FAIL2BAN_TOTAL_BANS")"
@@ -479,6 +509,10 @@ build_protection_section() {
             out+=("$(printf '%-16s %5s' "$jail" "$count")")
         done <<<"$rows"
         out+=("")
+    fi
+
+    if (( ENABLE_UFW != 1 )); then
+        return
     fi
 
     if (( ${#ufw_rules[@]} == 0 )); then
@@ -689,12 +723,14 @@ render_dashboard() {
     local -a status_section=()
     local -a status_path_section=()
     local -a protection_section=()
+    local -a services_section=()
     local -a scanner_section=()
     local -a error_section=()
     local -a alert_section=()
     local -a overview_box=()
     local -a status_box=()
     local -a protection_box=()
+    local -a services_box=()
     local -a tcp_box=()
     local -a process_watch_box=()
     local -a connection_flow_box=()
@@ -764,12 +800,16 @@ render_dashboard() {
     build_status_section status_section "$rpm" "$new_ips" "$avg_size"
     build_ranked_section status_path_section "Top Status Paths" status_path_counts "$TOP_N" "$(printf '%-32s %6s' "Status Path" "Hits")" '%-32s %6s' "waiting for data"
     build_protection_section protection_section
+    build_services_section services_section
     build_recent_section scanner_section "Recent Scanners" scanner_events "none"
     build_recent_section error_section "Recent Error Log" error_events "none"
     build_recent_section alert_section "Recent Alerts" alert_events "none"
     render_box overview_section "$overview_width" overview_box
     render_box status_section "$summary_left_width" status_box
     render_box protection_section "$summary_center_width" protection_box
+    if (( ${#services_section[@]} > 0 )); then
+        render_box services_section "$overview_width" services_box
+    fi
     render_box live_tcp_section "$summary_right_width" tcp_box
     render_box process_watch_section "$overview_width" process_watch_box
     render_box connection_flow_section "$overview_width" connection_flow_box
@@ -790,6 +830,10 @@ render_dashboard() {
         printf '\n'
         print_box_row status_box protection_box tcp_box
         printf '\n'
+        if (( ${#services_box[@]} > 0 )); then
+            printf '%s\n' "${services_box[@]}"
+            printf '\n'
+        fi
         printf '%s\n' "${endpoint_box[@]}"
         printf '\n'
         print_box_row ip_box network_box agent_box
@@ -1019,6 +1063,9 @@ apply_snapshot_buffer() {
     local -A new_live_connection_flow_counts=()
     local -A new_fail2ban_current_bans_by_jail=()
 
+    service_states=()
+    database_metrics=()
+
     for line in "${snapshot_buffer[@]}"; do
         if [[ "$line" == __SECTION__:* ]]; then
             current_section="${line#__SECTION__:}"
@@ -1061,6 +1108,12 @@ apply_snapshot_buffer() {
                     fail2ban_jail_stats_seen=1
                 fi
                 parse_fail2ban_jail_line "$jail" "$line" new_fail2ban_current_bans_by_jail new_current_bans_count new_total_bans_count
+                ;;
+            SERVICES)
+                parse_service_snapshot_line "$line"
+                ;;
+            DATABASE)
+                parse_database_snapshot_line "$line"
                 ;;
         esac
     done
@@ -1121,10 +1174,9 @@ process_nginx_line() {
 
     ip=$(extract_ip "$line")
     path=$(extract_path "$line")
-    status=$(extract_status "$line")
     method=$(extract_method "$line")
     agent=$(extract_user_agent "$line")
-    size=$(extract_response_size "$line")
+    extract_response_fields "$line" status size
 
     [[ -z "$ip" ]] && return
 
@@ -1171,14 +1223,14 @@ process_snapshot_payload() {
         return
     fi
 
-    if [[ "$payload" == "__SNAPSHOT_END__" ]]; then
-        SNAPSHOT_COLLECTING=0
-        apply_snapshot_buffer
-        return
-    fi
-
     if (( SNAPSHOT_COLLECTING == 1 )); then
-        snapshot_buffer+=("$payload")
+        if [[ "$payload" == "__SNAPSHOT_END__" ]]; then
+            SNAPSHOT_COLLECTING=0
+            apply_snapshot_buffer
+            snapshot_buffer=()
+        else
+            snapshot_buffer+=("$payload")
+        fi
     fi
 }
 
@@ -1189,7 +1241,7 @@ process_tagged_line() {
     source="${tagged_line%%|*}"
     payload="${tagged_line#*|}"
 
-    if [[ "$tagged_line" != *'|'* ]]; then
+    if [[ "$tagged_line" != *'|'* || "$source" == *[[:space:]]* ]]; then
         source="nginx"
         payload="$tagged_line"
     fi
@@ -1208,6 +1260,11 @@ process_tagged_line() {
             process_snapshot_payload "$payload"
             ;;
     esac
+}
+
+snapshots_enabled() {
+    (( ENABLE_UFW == 1 || ENABLE_SS == 1 || ENABLE_SYSTEM_METRICS == 1 || ENABLE_FAIL2BAN_STATUS == 1
+        || ${#SERVICE_UNITS[@]} > 0 || ENABLE_DB_METRICS == 1 ))
 }
 
 build_snapshot_remote_command() {
@@ -1261,6 +1318,14 @@ build_snapshot_remote_command() {
         command+="done; "
     fi
 
+    if (( ${#SERVICE_UNITS[@]} > 0 )); then
+        command+=$(build_service_snapshot_command)
+    fi
+
+    if (( ENABLE_DB_METRICS == 1 )); then
+        command+=$(build_database_snapshot_command)
+    fi
+
     command+="printf '__SNAPSHOT_END__\n';"
     printf '%s\n' "$command"
 }
@@ -1268,7 +1333,13 @@ build_snapshot_remote_command() {
 start_remote_tail_stream() {
     local tag="$1"
     local fifo_path="$2"
-    local remote_command="$3"
+    shift 2
+    local remote_command="tail -q -F --"
+    local path
+
+    for path in "$@"; do
+        remote_command+=" $(quote_remote_arg "$path")"
+    done
 
     (
         ssh "${SSH_ARGS[@]}" "$SERVER" "$remote_command" 2>/dev/null | while IFS= read -r line; do
@@ -1312,17 +1383,19 @@ start_streams() {
     stream_fifo="$(mktemp -u "$SCRIPT_DIR/.radar-stream.XXXXXX")"
     mkfifo "$stream_fifo"
 
-    start_remote_tail_stream "nginx" "$stream_fifo" "tail -f '$LOG'"
+    if (( ${#ACCESS_LOGS[@]} > 0 )); then
+        start_remote_tail_stream "nginx" "$stream_fifo" "${ACCESS_LOGS[@]}"
+    fi
 
     if (( ENABLE_ERROR_LOG == 1 )); then
-        start_remote_tail_stream "nginx_error" "$stream_fifo" "tail -f '$ERROR_LOG'"
+        start_remote_tail_stream "nginx_error" "$stream_fifo" "$ERROR_LOG"
     fi
 
     if (( ENABLE_FAIL2BAN == 1 )); then
-        start_remote_tail_stream "fail2ban" "$stream_fifo" "tail -f '$FAIL2BAN_LOG'"
+        start_remote_tail_stream "fail2ban" "$stream_fifo" "$FAIL2BAN_LOG"
     fi
 
-    if (( ENABLE_UFW == 1 || ENABLE_SS == 1 || ENABLE_SYSTEM_METRICS == 1 || ENABLE_FAIL2BAN_STATUS == 1 )); then
+    if snapshots_enabled; then
         snapshot_command=$(build_snapshot_remote_command)
         start_remote_poll_stream "snapshot" "$stream_fifo" "$SNAPSHOT_POLL_SECONDS" "$snapshot_command"
     fi

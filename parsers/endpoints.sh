@@ -25,10 +25,6 @@ extract_user_agent() {
     [[ -n "$agent" && "$agent" != "-" ]] && printf '%s\n' "$agent" || printf '(none)\n'
 }
 
-extract_response_size() {
-    awk '{print $10}' <<<"$1"
-}
-
 record_endpoint_hit() {
     local path="$1"
 
