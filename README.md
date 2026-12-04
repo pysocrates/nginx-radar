@@ -1,6 +1,6 @@
 # nginx-radar
 
-`nginx-radar` is a local Bash dashboard for watching nginx traffic over SSH.
+`nginx-radar` is a local Bash dashboard for watching web traffic and service health over SSH.
 It tails remote logs, aggregates requests in memory, and refreshes a terminal view with the traffic and security signals that usually matter first.
 
 Nothing is installed on the server. The tool runs locally and executes ordinary SSH commands against the remote host.
@@ -16,12 +16,13 @@ Nothing is installed on the server. The tool runs locally and executes ordinary 
 - suspicious probe hits like `.php`, `/.env`, and `/wp-admin`
 - burst alerts when one IP exceeds the configured short window
 - optional error-log, Fail2Ban, UFW, TCP, and host-metric panels
+- optional systemd unit status and MariaDB/MySQL connection and query counters
 
 ## Requirements
 
-- Bash 4+ on your local machine
+- Bash 4.4 or newer on your local machine
 - SSH access to the server
-- read access to nginx logs on the server
+- read access to the remote log files you choose to monitor
 
 Optional remote commands used by the extra panels:
 
@@ -31,6 +32,8 @@ Optional remote commands used by the extra panels:
 - `free`
 - `ps`
 - `fail2ban-client`
+- `systemctl` for service status
+- `mariadb` or `mysql` and `timeout` for database metrics
 
 If those are missing, disable the related toggles in `config.env`.
 
@@ -64,17 +67,50 @@ Then run:
 `KEY=""` means `ssh` will use your normal SSH agent and `~/.ssh/config`.
 If you want a dedicated key file, set `KEY` to a local path like `~/.ssh/my-key.pem`.
 
+## AlmaLinux with cPanel
+
+For Apache on cPanel with EasyApache 4, set `ACCESS_LOGS` in `config.env` to the per-domain files you want to watch. Use the access logs from one web server if nginx proxies to Apache, so you count each request once. [Apache log locations](https://docs.cpanel.net/ea4/apache/about-apache/) · [Domain log filenames](https://docs.cpanel.net/knowledge-base/cpanel-product/the-cpanel-log-files/)
+
+```bash
+SERVER="monitor@example-host"
+ACCESS_LOGS=(
+    "/etc/apache2/logs/domlogs/example.com"
+    "/etc/apache2/logs/domlogs/example.com-ssl_log"
+)
+ERROR_LOG="/etc/apache2/logs/error_log"
+ENABLE_UFW=0
+ENABLE_FAIL2BAN=0
+ENABLE_FAIL2BAN_STATUS=0
+SERVICE_UNITS=(cpanel.service httpd.service mariadb.service)
+```
+
+Use the unit names on your host. For example, use `mysqld.service` for MySQL where applicable. Add `nginx.service` if you use cPanel's nginx package. The Services panel reports systemd states such as `active`, `inactive`, `failed`, and `not-found`.
+
+For service-only monitoring, set `LOG=""`, leave `ACCESS_LOGS` empty, and set `ENABLE_ERROR_LOG=0` and `ENABLE_FAIL2BAN=0`. Keep the service list, database metrics, or another snapshot collector enabled.
+
+### MariaDB and MySQL metrics
+
+Set `ENABLE_DB_METRICS=1` to run `SHOW GLOBAL STATUS` from the SSH host. The panel shows whether the query succeeded, connected and running threads, cumulative slow queries and aborted connects, and database uptime. Unit status remains visible even when the database query fails. [MariaDB status variables](https://mariadb.com/docs/server/server-management/variables-and-modes/server-status-variables) · [MySQL `SHOW STATUS`](https://dev.mysql.com/doc/refman/8.4/en/show-status.html)
+
+The poll uses the remote `mariadb` client, falling back to `mysql` when `mariadb` is absent. It uses that client's normal authentication unless you set `DB_DEFAULTS_FILE` to a remote client option file. Use an account dedicated to monitoring and keep credentials in the remote client's option file or login configuration. The query has an eight-second timeout.
+
+```bash
+ENABLE_DB_METRICS=1
+DB_DEFAULTS_FILE="/home/monitor/.radar-db.cnf"
+```
+
 ## Config Notes
 
 `config.env.example` is the committed template.
-`config.env` is ignored by Git and is meant for machine-specific values.
+Keep your machine-specific `config.env` local.
 
 Most useful settings:
 
 - `SERVER`: SSH target in `user@host` format
 - `KEY`: optional SSH private key path
-- `LOG`: nginx access log path
-- `ERROR_LOG`: nginx error log path
+- `LOG`: single combined-format access log path
+- `ACCESS_LOGS`: Bash array of combined-format access log paths that takes precedence over `LOG` when populated
+- `ERROR_LOG`: nginx or Apache error log path
 - `FAIL2BAN_LOG`: Fail2Ban log path
 - `FAIL2BAN_CLIENT_PREFIX`: optional prefix for `fail2ban-client`, for example `sudo -n`
 - `NGINX_FD_PREFIX`: optional prefix for nginx fd inspection, for example `sudo -n`
@@ -130,17 +166,16 @@ That allows the dashboard to read the `ps`-based memory, thread, and gunicorn co
 
 In normal remote mode, `nginx-radar` uses SSH to run commands such as:
 
-- `tail -f /var/log/nginx/access.log`
-- `tail -f /var/log/nginx/error.log`
-- `tail -f /var/log/fail2ban.log`
+- `tail -q -F --` with configured log paths, following filenames across rotation
 - `ufw status numbered`
-- `ss -tn state established`
+- `ss -tn`
 - `uptime`
 - `free -m`
 - `ps aux --sort=-%mem | head -n 6`
 - `ps -eLf | awk '/python/ && $0 !~ /awk/ {count++} END {print count+0}'`
 - `ps -eo comm=,args= | awk '/gunicorn/ {count++} END {print count+0}'`
 - `fail2ban-client status`
+- `systemctl show` and `SHOW GLOBAL STATUS` when configured
 
 If your SSH user cannot read those logs directly, you have three practical options:
 
@@ -225,6 +260,4 @@ Permission denied on logs
 
 ## Repo Notes
 
-- `config.env` is ignored by Git
-- temporary FIFO files are ignored by Git
 - `LICENSE` is MIT

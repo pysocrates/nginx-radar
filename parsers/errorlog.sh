@@ -3,7 +3,8 @@
 extract_error_client_ip() {
     local line="$1"
 
-    if [[ "$line" =~ client:[[:space:]]*([0-9]{1,3}(\.[0-9]{1,3}){3}) ]]; then
+    if [[ "$line" =~ client:[[:space:]]*([0-9]{1,3}(\.[0-9]{1,3}){3}) ]] ||
+        [[ "$line" =~ \[client[[:space:]]+([0-9]{1,3}(\.[0-9]{1,3}){3})(:[0-9]+)?\] ]]; then
         printf '%s\n' "${BASH_REMATCH[1]}"
     fi
 }
